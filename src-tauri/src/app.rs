@@ -4461,9 +4461,14 @@ impl Core {
     pub async fn copy_t3_pairing_link(self: &Arc<Self>, id: &str) -> Res<()> {
         let (client, account) = self.signed_in()?;
         let desktop = self.read_in(account, |i| i.sync_version(Ade::T3)).flatten();
-        connect::ready_for_pairing_again(&client, Ade::T3, id, desktop.as_deref(), |v, out| {
-            self.record_sync(id, v, out, account)
-        })
+        connect::ready_for_pairing_again(
+            &client,
+            Ade::T3,
+            self.t3_grace_for(account, id),
+            id,
+            desktop.as_deref(),
+            |v, out| self.record_sync(id, v, out, account),
+        )
         .await?;
         let port = client.publish_port(id, ade::t3::PORT).await?;
         let unavailable = || {
@@ -10047,6 +10052,12 @@ mod tests {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (core, opened, copied, server) = t3_switch_core(true, Some(dir.path())).await;
+            core.set_settings(Arc::new(crate::settings::FileSettings::new(
+                dir.path().join("settings.json"),
+            )));
+            core.set_t3_probe_grace(7, "org-me", 75).unwrap();
+            #[cfg(unix)]
+            let before = server.received_requests().await.unwrap().len();
             Mock::given(method("POST"))
                 .and(path("/v1/machines/m1/ports"))
                 .respond_with(
@@ -10063,6 +10074,26 @@ mod tests {
                 .count();
             if address == "https://dev.example.test/" {
                 result.unwrap();
+                #[cfg(unix)]
+                {
+                    let version = requests[before..]
+                        .iter()
+                        .find(|r| r.url.path().ends_with("/exec"))
+                        .unwrap()
+                        .body_json::<serde_json::Value>()
+                        .unwrap();
+                    let output = std::process::Command::new("sh")
+                        .env_clear()
+                        .env("HOME", dir.path())
+                        .env("PATH", "/usr/bin:/bin")
+                        .arg("-c")
+                        .arg(version["cmd"].as_str().unwrap())
+                        .output()
+                        .unwrap();
+                    assert!(output.status.success());
+                    let grace = dir.path().join(".local/share/t3-instabox/probe-grace");
+                    assert_eq!(std::fs::read_to_string(grace).unwrap(), "75\n");
+                }
                 assert_eq!(
                     take(&copied),
                     ["https://dev.example.test/pair#token=abc123"]
